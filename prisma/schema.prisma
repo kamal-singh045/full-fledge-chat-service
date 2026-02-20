@@ -1,0 +1,265 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// NOTE: Users live in the separate Auth service.
+/// Here we store only `userId` (string/uuid) as a foreign reference.
+
+model Conversation {
+  id              String           @id @default(uuid())
+  type            ConversationType
+  title           String?
+  description     String?
+  avatarUrl       String?          @map("avatar_url")
+  createdByUserId String?          @map("created_by_user_id")
+  directKey       String?          @unique @map("direct_key") // only for direct chat
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  participants ConversationParticipant[]
+  messages     Message[]
+  calls        Call[]
+
+  @@index([type])
+  @@index([updatedAt])
+  @@map("conversation")
+}
+
+model ConversationParticipant {
+  id             String          @id @default(uuid())
+  conversationId String          @map("conversation_id")
+  userId         String          @map("user_id")
+  role           ParticipantRole @default(MEMBER)
+  joinedAt       DateTime        @default(now()) @map("joined_at")
+  leftAt         DateTime?       @map("left_at")
+  isMuted        Boolean         @default(false) @map("is_muted")
+  muteUntil      DateTime?       @map("mute_until")
+  isArchived     Boolean         @default(false) @map("is_archived")
+  pinnedAt       DateTime?       @map("pinned_at")
+  lastReadAt     DateTime?       @map("last_read_at")
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, userId])
+  @@index([userId])
+  @@map("conversation_participant")
+}
+
+model Message {
+  id             String      @id @default(uuid())
+  conversationId String      @map("conversation_id")
+  senderUserId   String      @map("sender_user_id")
+  kind           MessageKind @default(TEXT)
+  text           String?
+  replyToId      String?     @map("reply_to_id")
+  clientNonce    String?     @map("client_nonce") // for idempotency from client
+  editedAt       DateTime?   @map("edited_at")
+  deletedAt      DateTime?   @map("deleted_at")
+  createdAt      DateTime    @default(now()) @map("created_at")
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  replyTo      Message?     @relation("MessageReplies", fields: [replyToId], references: [id])
+  replies      Message[]    @relation("MessageReplies")
+
+  attachments Attachment[]
+  receipts    MessageReceipt[]
+  reactions   MessageReaction[]
+
+  @@unique([conversationId, clientNonce])
+  @@index([conversationId, createdAt])
+  @@index([senderUserId, createdAt])
+  @@map("message")
+}
+
+model Attachment {
+  id         String         @id @default(uuid())
+  messageId  String         @map("message_id")
+  type       AttachmentType
+  fileName   String?        @map("file_name")
+  mimeType   String?        @map("mime_type")
+  sizeBytes  Int            @map("size_bytes")
+  sha256     String?
+  storageKey String         @map("storage_key") // e.g. S3 key
+  url        String? // optional signed URL cache (usually compute on demand)
+  width      Int?
+  height     Int?
+  durationMs Int?           @map("duration_ms")
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@map("attachment")
+}
+
+/// Per-user delivery/read tracking.
+/// For large groups, this can be expensive; see README for scaling options.
+model MessageReceipt {
+  id          String        @id @default(uuid())
+  messageId   String        @map("message_id")
+  userId      String        @map("user_id")
+  status      ReceiptStatus @default(SENT)
+  deliveredAt DateTime?     @map("delivered_at")
+  readAt      DateTime?     @map("read_at")
+  createdAt   DateTime      @default(now()) @map("created_at")
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId])
+  @@index([userId, status])
+  @@map("message_receipt")
+}
+
+model MessageReaction {
+  id        String   @id @default(uuid())
+  messageId String   @map("message_id")
+  userId    String   @map("user_id")
+  emoji     String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId, emoji])
+  @@index([messageId])
+  @@map("message_reaction")
+}
+
+/// Call is created when a user starts an audio/video session.
+/// Media is peer-to-peer (WebRTC) and/or SFU (not stored here).
+/// This table is for signaling, membership, and audit.
+model Call {
+  id              String     @id @default(uuid())
+  conversationId  String     @map("conversation_id")
+  kind            CallKind
+  createdByUserId String     @map("created_by_user_id")
+  startedAt       DateTime   @default(now()) @map("started_at")
+  endedAt         DateTime?  @map("ended_at")
+  status          CallStatus @default(RINGING)
+
+  conversation    Conversation         @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  participants    CallParticipant[]
+  signalingEvents CallSignalingEvent[]
+
+  @@index([conversationId, startedAt])
+  @@map("call")
+}
+
+model CallParticipant {
+  id       String              @id @default(uuid())
+  callId   String              @map("call_id")
+  userId   String              @map("user_id")
+  joinedAt DateTime            @default(now()) @map("joined_at")
+  leftAt   DateTime?           @map("left_at")
+  role     CallParticipantRole @default(ATTENDEE)
+
+  call Call @relation(fields: [callId], references: [id], onDelete: Cascade)
+
+  @@unique([callId, userId])
+  @@index([userId])
+  @@map("call_participant")
+}
+
+/// Optional: persist signaling for debugging / reliability.
+/// You can also keep this in Redis streams / Kafka instead.
+model CallSignalingEvent {
+  id         String   @id @default(uuid())
+  callId     String   @map("call_id")
+  fromUserId String   @map("from_user_id")
+  toUserId   String?  @map("to_user_id")
+  type       String // "offer" | "answer" | "iceCandidate" | ...
+  payload    Json
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  call Call @relation(fields: [callId], references: [id], onDelete: Cascade)
+
+  @@index([callId, createdAt])
+  @@map("call_signaling_event")
+}
+
+model UserBlock {
+  id            String   @id @default(uuid())
+  blockerUserId String   @map("blocker_user_id")
+  blockedUserId String   @map("blocked_user_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@unique([blockerUserId, blockedUserId])
+  @@index([blockedUserId])
+  @@map("user_block")
+}
+
+model Device {
+  id         String         @id @default(uuid())
+  userId     String         @map("user_id")
+  platform   DevicePlatform
+  pushToken  String?        @map("push_token")
+  lastSeenAt DateTime       @default(now()) @map("last_seen_at")
+  createdAt  DateTime       @default(now()) @map("created_at")
+
+  @@unique([platform, pushToken])
+  @@index([userId])
+  @@map("device")
+}
+
+enum ConversationType {
+  DIRECT
+  GROUP
+}
+
+enum ParticipantRole {
+  MEMBER
+  ADMIN
+}
+
+enum MessageKind {
+  TEXT
+  ATTACHMENT
+  SYSTEM
+}
+
+enum AttachmentType {
+  IMAGE
+  VIDEO
+  AUDIO
+  FILE
+}
+
+enum ReceiptStatus {
+  SENT
+  DELIVERED
+  READ
+}
+
+enum CallKind {
+  AUDIO
+  VIDEO
+}
+
+enum CallStatus {
+  RINGING
+  ONGOING
+  ENDED
+  MISSED
+}
+
+enum CallParticipantRole {
+  HOST
+  ATTENDEE
+}
+
+enum DevicePlatform {
+  IOS
+  ANDROID
+  WEB
+  DESKTOP
+}
